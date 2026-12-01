@@ -13,7 +13,8 @@ Usage:
   sid2uze.py convert tune.sid [--song N] [--seconds S] --out NAME
   sid2uze.py convert --ram dump.bin --init AE00,AE09 --play AE0C --out NAME
       writes NAME.mid, NAME_patches.inc, NAME_report.txt, and NAME_stream.bin +
-      NAME_stream.h (the song in the kernel's MUSIC_ENGINE=STREAM format)
+      NAME_stream.h (the song in the kernel's MUSIC_ENGINE=STREAM format);
+      with --uzt also NAME.uzt, a song with its patches for UzeTracker
   sid2uze.py analyse ...              (activity and size report only)
   sid2uze.py dump    ... --out regs.txt  (frame-by-frame register log)
 
@@ -24,6 +25,7 @@ Then:  midiconv -f 72 [-1 -2 -3] NAME.mid NAME_song.inc
 This tool is GPL-3.0-or-later.
 """
 import argparse, struct, sys
+from collections import Counter
 
 PAL_HZ = 50
 SENTINEL = 0xFFF0
@@ -365,6 +367,175 @@ def encode_stream(events, loop_start, loop_end):
             out.append(0xC0)
     return bytes(out), loop_off
 
+
+# ------------------------------------------------------------------ UzeTracker song (.UZT)
+PC_CODES = {n: i for i, n in enumerate((
+    'PC_ENV_SPEED', 'PC_NOISE_PARAMS', 'PC_WAVE', 'PC_NOTE_UP', 'PC_NOTE_DOWN', 'PC_NOTE_CUT',
+    'PC_NOTE_HOLD', 'PC_ENV_VOL', 'PC_PITCH', 'PC_TREMOLO_LEVEL', 'PC_TREMOLO_RATE', 'PC_SLIDE',
+    'PC_SLIDE_SPEED', 'PC_LOOP_START', 'PC_LOOP_END'))}
+UZT_ROWS, UZT_MAXPAT, UZT_MAXORD, UZT_MAXINST = 64, 64, 128, 64
+UZT_MAXCMDS, UZT_PLAYCMDS = 31, 20     # commands a patch slot stores / the tracker plays
+UZT_OFF = 0x80
+UZT_VOLUME = 70      # note volume 1-127 (written as Cxx = volume/2): four loud SID voices
+                     # summed at the MIDI/stream outputs' 100 clip the Uzebox mixer
+UZT_TEMPO = 125      # the tracker ticks when a counter, +tempo per 60 Hz frame, passes 150:
+                     # tempo 125 = 50 ticks a second, one tick per C64 (PAL) frame
+
+def uzt_short_name(k):
+    if k[0] == 'noise':
+        nm = 'noise %d AD%02X SR%02X' % (k[1], k[2], k[3]) + (' fall' if k[4] else '')
+    else:
+        w = {1: 'saw', 2: 'tri', 3: 'sq25', 4: 'sq50', 5: 'sq75', 6: 'ring'}[k[1]]
+        nm = '%s AD%02X SR%02X' % (w, k[2], k[3]) + {'static': '', 'arp': ' arp', 'steps': ' steps'}[k[4][0]]
+    return nm[:22]
+
+def uzt_grid(ons):
+    """Row length g in C64 frames (1-16, the tracker speed) and its phase: the longest row
+    that puts at least 97% of the notes on a row start without two notes of one channel
+    landing in the same row. Notes off the grid get an EDx (note delay) effect."""
+    times = [t for t, ch in ons]
+    for g in range(16, 1, -1):
+        phase, n = Counter(t % g for t in times).most_common(1)[0]
+        if n < 0.97 * len(times): continue
+        origin = phase if min(times) >= phase else phase - g
+        cells = Counter(((t - origin) // g, ch) for t, ch in ons)
+        if max(cells.values()) == 1: return g, origin
+    return 1, 0
+
+def uzt_patch_bytes(k):
+    cmds = patch_commands(k)
+    stored = cmds[:UZT_MAXCMDS]
+    b = bytearray(128)
+    b[0] = 1 if k[0] == 'noise' else 0
+    b[1] = len(stored) * 3 + 2
+    nm = uzt_short_name(k).encode('ascii')
+    b[2:2 + len(nm)] = nm
+    st = bytearray()
+    for d, c, prm in stored: st += bytes((d & 255, PC_CODES[c], prm & 255))
+    st += b'\x00\xff'
+    b[32:32 + len(st)] = st
+    return bytes(b), len(cmds)
+
+def write_uzt(path, title, sev, order, loop, end):
+    """Write a UzeTracker song: patch slots 0-63 from the instruments, the notes on a row
+    grid at one tick per C64 frame (tempo 125, speed = frames per row), split into 64-row
+    patterns with repeats shared, and the restart position at the loop start.
+    sev: (frame, 'pc', ch, patch) / (frame, 'on', ch, note, vol) in C64 frames.
+    Returns report lines."""
+    rep = []
+    # --- instruments: at most 64 slots; extra ones play on the nearest kept one
+    use = Counter()
+    cur = {}
+    evs = []                                          # (t, ch, note|UZT_OFF, patch)
+    for e in sorted(sev, key=lambda e: (e[0], 0 if e[1] == 'pc' else 1)):
+        if e[0] >= end: continue
+        if e[1] == 'pc': cur[e[2]] = e[3]; continue
+        t, _, ch, note, vol = e
+        if vol: use[cur[ch]] += 1; evs.append((t, ch, note, cur[ch]))
+        else: evs.append((t, ch, UZT_OFF, cur.get(ch, 0)))
+    remap = {i: i for i in range(len(order))}
+    if len(order) > UZT_MAXINST:
+        keep = sorted(range(len(order)), key=lambda i: -use[i])[:UZT_MAXINST]
+        def dist(a, b):
+            ka, kb = order[a], order[b]
+            if ka[0] != kb[0]: return 1e9
+            d = abs((ka[2] >> 4) - (kb[2] >> 4)) + abs((ka[2] & 15) - (kb[2] & 15)) + abs((ka[3] >> 4) - (kb[3] >> 4))
+            return d + (0 if ka[1] == kb[1] else 20) + (0 if (ka[0] == 'noise' or ka[4] == kb[4]) else 10)
+        slot = {old: new for new, old in enumerate(keep)}
+        for i in range(len(order)):
+            remap[i] = slot[i] if i in slot else slot[min(keep, key=lambda j: dist(i, j))]
+        rep.append('UZT: %d instruments, 64 patch slots: the %d least used play on the closest kept patch'
+                   % (len(order), len(order) - UZT_MAXINST))
+        slots = [order[i] for i in keep]
+    else:
+        slots = list(order)
+    inst = bytearray()
+    long_patches = []
+    for i, k in enumerate(slots):
+        b, n = uzt_patch_bytes(k)
+        inst += b
+        if n > UZT_PLAYCMDS: long_patches.append((i, n))
+    for i in range(len(slots), UZT_MAXINST):           # empty slots as the tracker makes them
+        b = bytearray(128); b[1] = 2; b[33] = 0xff; inst += b
+    if long_patches:
+        rep.append('UZT: patches longer than the %d commands the tracker plays: %s'
+                   % (UZT_PLAYCMDS, ', '.join('%02d (%d)' % x for x in long_patches)))
+    # --- row grid
+    ons = [(t, ch) for t, ch, n, p in evs if n != UZT_OFF]
+    g, origin = uzt_grid(ons)
+    rowof = lambda t: (t - origin) // g
+    ls = loop[0] if loop else 0
+    ls_row = max(0, round((ls - origin) / g)) if loop else 0
+    end_row = round((end - origin) / g)
+    if loop and (ls - origin) % g:
+        rep.append('UZT: loop start moved %+d frames onto a row' % (origin + ls_row * g - ls))
+    if (end - origin) % g:
+        rep.append('UZT: loop end moved %+d frames onto a row' % (origin + end_row * g - end))
+    rows = {}
+    dropped = delayed = lifted = 0
+    for t, ch, note, p in evs:
+        r = rowof(t)
+        if r >= end_row: continue
+        tick = (t - origin) % g
+        row = rows.setdefault(r, [None] * 4)
+        if note != UZT_OFF:
+            if row[ch] and row[ch][0] != UZT_OFF: dropped += 1; continue
+            if note < 12: note += 12; lifted += 1
+            row[ch] = (min(note, 127), remap[p], tick)
+            if tick: delayed += 1
+        elif not row[ch]:
+            row[ch] = (UZT_OFF, remap[p], tick)
+    # --- patterns: intro rows [0, ls_row), then the loop [ls_row, end_row)
+    def build(L):
+        pats, index, orders = [], {}, []
+        for a, b in ((0, ls_row), (ls_row, end_row)):
+            for c0 in range(a, b, L):
+                n = min(L, b - c0)
+                pat = bytearray(UZT_ROWS * 16)
+                last = [None] * 4                     # instrument written so far in this pattern
+                for r in range(n):
+                    row = rows.get(c0 + r)
+                    if not row: continue
+                    for ch, cell in enumerate(row):
+                        if not cell: continue
+                        note, p, tick = cell
+                        o = r * 16 + ch * 4
+                        pat[o] = 60 if (ch == 3 and note != UZT_OFF) else note
+                        if note != UZT_OFF and last[ch] != p:
+                            pat[o + 1] = p + 1; last[ch] = p
+                            if not tick: pat[o + 2], pat[o + 3] = 0xC, (UZT_VOLUME + 1) // 2
+                        if tick: pat[o + 2], pat[o + 3] = 0xE, 0xD0 | tick
+                if n < UZT_ROWS:                      # pattern break on the last row
+                    o = (n - 1) * 16
+                    free = [ch for ch in range(4) if pat[o + ch * 4 + 2] == 0] or \
+                           [ch for ch in range(4) if pat[o + ch * 4 + 2] == 0xC] or [3]
+                    o += free[0] * 4
+                    pat[o + 2], pat[o + 3] = 0xD, 0
+                key = bytes(pat)
+                if key not in index: index[key] = len(pats); pats.append(key)
+                orders.append(index[key])
+        return pats, orders
+    for L in (64, 32, 16):
+        pats, orders = build(L)
+        if len(pats) <= UZT_MAXPAT and len(orders) <= UZT_MAXORD: break
+    else:
+        raise SystemExit('UZT: the song needs %d patterns and %d positions (UzeTracker has 64 and 128); '
+                         'try a shorter --seconds or --loop' % (len(pats), len(orders)))
+    restart = len(range(0, ls_row, L))
+    hdr = bytearray(0x100)
+    hdr[0:4] = b'UZT1'
+    nm = title.encode('ascii', 'replace')[:20]
+    hdr[4:4 + len(nm)] = nm
+    hdr[24], hdr[25], hdr[26], hdr[27], hdr[28] = len(orders), restart, g, UZT_TEMPO, len(pats)
+    ordb = bytearray(0x100); ordb[:len(orders)] = bytes(orders)     # 0x100-0x1FF, 128 used
+    open(path, 'wb').write(bytes(hdr) + bytes(ordb) + bytes(inst) + b''.join(pats))
+    rep.append('UZT: speed %d (%d C64 frames a row), tempo %d, %d rows, %d positions, %d patterns (%d-row), restart at %d, note volume %d'
+               % (g, g, UZT_TEMPO, end_row, len(orders), len(pats), L, restart, UZT_VOLUME))
+    if delayed: rep.append('UZT: %d notes off the row grid use an EDx note delay' % delayed)
+    if dropped: rep.append('UZT: %d notes dropped (two notes of one channel in one row)' % dropped)
+    if lifted: rep.append('UZT: %d notes below C-0 raised an octave' % lifted)
+    return rep
+
 # ------------------------------------------------------------------ MIDI
 def vlq(n):
     b = [n & 0x7F]; n >>= 7
@@ -459,6 +630,7 @@ def coarse_adsr(ad, sr):
 
 GAP_FRAMES = 4
 MAX_TAIL = 2.0
+WRITE_UZT = False
 
 def convert(tune, frames, out, cache=None, forced_loop=None):
     import os, pickle
@@ -526,6 +698,7 @@ def convert(tune, frames, out, cache=None, forced_loop=None):
                 tracks[ch].append((max(st + 1, en), bytes([0x80 | ch, note, 0])))
                 sev.append((max(st + 1, en), 'on', ch, note, 0))
     write_midi(out + '.mid', tracks, (loop[0], end) if loop else None)
+    uzt_rep = write_uzt(out + '.uzt', tune.name or out_name(out), sev, order, loop, end) if WRITE_UZT else []
     # Uzebox stream song: C64 frames -> 60 Hz frames (rounded from the exact time, no drift)
     conv = lambda f: int(round(f * 60 / PAL_HZ))
     # program changes in force at the loop start must be re-sent there, so the loop
@@ -578,10 +751,12 @@ def convert(tune, frames, out, cache=None, forced_loop=None):
     rep.append('  ring-modulated notes: %d - played on a distorted sine (wave 6)' % sum(1 for n in notes if n['kind'] == 'ring'))
     rep.append('  pulse-width sweeps: played at the nearest of 25/50/75% duty')
     if tail_cut: rep.append('silent tail trimmed: %.1f s (the loop restarts %.1f s after the last note)' % (tail_cut / PAL_HZ, MAX_TAIL))
+    rep += uzt_rep
     open(out + '_report.txt', 'w').write('\n'.join(rep) + '\n')
     print('\n'.join(rep))
     print('stream song: %d bytes (this goes into ikspi.bin), loop restarts at offset %d' % (len(stream), loop_off))
     print('wrote %s.mid, %s_patches.inc, %s_report.txt, %s_stream.bin, %s_stream.h' % (out, out, out, out, out))
+    if WRITE_UZT: print('wrote %s.uzt (UzeTracker song)' % out)
 
 def out_name(out):
     import os, re
@@ -613,12 +788,16 @@ def main():
     ap.add_argument('--gap', type=int, default=4, help='write a note-off only before a rest of at least this many frames (default 4)')
     ap.add_argument('--max-tail', type=float, default=2.0, help='trim silence before the loop point to this many seconds (default 2)')
     ap.add_argument('--loop', help='force the loop: START,LENGTH in seconds')
+    ap.add_argument('--uzt', action='store_true', help='also write NAME.uzt, a song for UzeTracker')
+    ap.add_argument('--uzt-volume', type=int, default=70, help='note volume in the .uzt, 1-127 (default 70)')
     ap.add_argument('--cache', help='save/reuse the captured register log (pickle), to skip the slow emulation on reruns')
     a = ap.parse_args()
     tune = get_tune(a)
     frames = int(a.seconds * PAL_HZ)
     if a.command == 'convert':
-        global GAP_FRAMES, MAX_TAIL
+        global GAP_FRAMES, MAX_TAIL, WRITE_UZT, UZT_VOLUME
+        WRITE_UZT = a.uzt
+        UZT_VOLUME = max(1, min(127, a.uzt_volume))
         GAP_FRAMES = a.gap
         MAX_TAIL = a.max_tail
         fl = None
